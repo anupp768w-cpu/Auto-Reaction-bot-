@@ -19,6 +19,10 @@ from ui import IKB
 log = logging.getLogger(__name__)
 ADMINS = set()
 issuer_name = None
+# All manager and worker dispatchers run in one process. Only an explicit,
+# persisted "off" opens access. Do not query Supabase on every channel post.
+premium_required = True
+FREE_ACCESS = "✅ Free access is active. No payment is required. Send /start to continue."
 DEFAULT_NOTICE = (
     "Thank you for using Reaction Bot Pro. Every reaction takes just a moment, "
     "but keeping your bots online around the clock comes with ongoing hosting costs.\n\n"
@@ -68,15 +72,25 @@ def receipt(config, order):
 
 async def initialize(username):
     """Check the schema before starting workers or announcing Premium."""
-    global issuer_name
+    global issuer_name, premium_required
     issuer_name = username
     sb = await db.get_client()
     await premium.check_schema(sb)
     await sb.table("premium_notices").select("user_id").limit(1).execute()
+    premium_required = await db.get_setting("premium_required", "on") != "off"
+    _owner_cache.clear()
+
+
+async def set_requirement(required: bool):
+    """Publish the change only after the database has accepted it."""
+    global premium_required
+    await db.set_setting("premium_required", "on" if required else "off")
+    premium_required = required
+    _owner_cache.clear()
 
 
 async def active(uid, *, owner=False):
-    if uid in ADMINS:
+    if uid in ADMINS or not premium_required:
         return True
     order = await premium.current(uid)
     allowed = bool(order and order["status"] == "paid")
@@ -92,6 +106,8 @@ async def active(uid, *, owner=False):
 async def owner_active(row):
     if not row or not row.get("owner_id"):
         return False
+    if not premium_required:
+        return True
     uid = int(row["owner_id"])
     expires, allowed = _owner_cache.get(uid, (0, False))
     if expires <= time.monotonic():
@@ -121,6 +137,8 @@ def keyboard(config, direct=False):
 
 
 async def prompt(message, *, main=False):
+    if not premium_required:
+        return await message.answer(FREE_ACCESS)
     config = await premium.settings()
     markup = keyboard(config, direct=main and message.chat.type == "private")
     text = notice(config)
@@ -137,6 +155,8 @@ async def support(message):
 async def status(message, main_dispatcher):
     if message.from_user.id in ADMINS:
         return await message.answer("Admin access is active. Send /admin to manage Premium.")
+    if not premium_required:
+        return await message.answer(FREE_ACCESS)
     order = await premium.current(message.from_user.id)
     if order and order["status"] == "paid":
         return await message.answer(active_text(order))
@@ -146,6 +166,9 @@ async def status(message, main_dispatcher):
 
 
 async def send_order(message, order, config, progress=None):
+    if not premium_required:
+        send = progress.edit_text if progress is not None else message.answer
+        return await send(FREE_ACCESS)
     razor = order["provider"] == "Razorpay"
     rows = [[IKB(text="Check payment".translate(_ITALIC), callback_data="pay:check")]]
     if not razor:
@@ -163,6 +186,8 @@ async def send_order(message, order, config, progress=None):
         progress = await message.answer(GENERATING)
     try:
         image = await upi_qr.render(order)
+        if not premium_required:
+            return await progress.edit_text(FREE_ACCESS)
         media = InputMediaPhoto(media=BufferedInputFile(image, filename="upi.png"),
                                 caption=text, parse_mode="HTML")
         await progress.edit_media(media=media, reply_markup=markup)
@@ -201,6 +226,9 @@ async def payment_callback(callback, bot):
         return await callback.answer("Access suspended.", show_alert=True)
     checking = callback.data == "pay:check"
     choosing = callback.data == "pay:methods"
+    # Previously issued orders may already be paid. Allow verification only.
+    if not premium_required and not checking:
+        return await callback.answer(FREE_ACCESS, show_alert=True)
     if not checking:
         config = await premium.settings()
     if not checking and not choosing:
@@ -219,16 +247,22 @@ async def payment_callback(callback, bot):
         if order and order["status"] == "paid":
             return await message.answer(active_text(order))
         if checking:
+            if not order and not premium_required:
+                return await message.answer(FREE_ACCESS)
             if not order:
                 return await message.answer("<i>No pending order. Open /premium to get started.</i>")
             result = await reconcile(order, bot)
             if result == "pending":
                 return await message.answer("<i>Payment is pending. We’ll continue checking automatically.</i>")
+            if result == "closed" and not premium_required:
+                return await message.answer(FREE_ACCESS)
             if result == "closed":
                 return await message.answer("<i>This order has expired. Open /premium for a new order.</i>")
             if result == "unchanged":
                 return await message.answer("<i>Your order has been updated. Check /premium for your status.</i>")
             return
+        if not premium_required:
+            return await message.answer(FREE_ACCESS)
         if choosing:
             if order:
                 return await send_order(message, order, config)
@@ -247,6 +281,9 @@ async def payment_callback(callback, bot):
                 await db.add_user(uid, username=callback.from_user.username, first_name=callback.from_user.first_name)
             except Exception as exc:
                 log.warning("Payer profile update failed (%s)", type(exc).__name__)
+            if not premium_required:
+                send = progress.edit_text if progress is not None else message.answer
+                return await send(FREE_ACCESS)
             order = await premium.create(uid, bot.id, provider, *plan, config["term"])
         elif (order["provider"] != provider or order.get("access_term", "lifetime") != config["term"]
               or premium.price(str(order["amount"])) != plan[0]):
@@ -315,6 +352,8 @@ async def monitor(*clients):
 
 async def notify_existing(*bots):
     """One notice per reachable unpaid account across restarts and main bots."""
+    if not premium_required:
+        return
     config = await premium.settings()
     text = notice(config)
     markup = keyboard(config, direct=True)
@@ -324,6 +363,8 @@ async def notify_existing(*bots):
     try:
         sb = await db.get_client()
         for uid in await db.get_all_user_ids():
+            if not premium_required:
+                return
             if uid in ADMINS:
                 continue
             try:
@@ -333,9 +374,13 @@ async def notify_existing(*bots):
                 for bot in bots:
                     try:
                         await asyncio.sleep(0.08)
+                        if not premium_required:
+                            return
                         await bot.send_message(uid, text, reply_markup=markup)
                     except TelegramRetryAfter as exc:
                         await asyncio.sleep(exc.retry_after + 1)
+                        if not premium_required:
+                            return
                         await bot.send_message(uid, text, reply_markup=markup)
                     except (TelegramForbiddenError, TelegramBadRequest):
                         continue

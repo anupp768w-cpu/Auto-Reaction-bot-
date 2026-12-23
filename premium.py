@@ -230,6 +230,20 @@ async def verify(order):
     return "pending"
 
 
+async def paid_user_ids():
+    """Bulk entitlement check for the admin inventory, including lifetime plans."""
+    sb = await db.get_client()
+
+    def query():
+        fields = "user_id" if legacy_schema else "user_id,expires_at"
+        return sb.table(TABLE).select(fields).eq("status", "paid").order("user_id")
+
+    rows = await db._fetch_all(query)
+    now = datetime.now(timezone.utc)
+    return {int(row["user_id"]) for row in rows if not row.get("expires_at") or
+            datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00")) > now}
+
+
 async def current(uid):
     sb = await db.get_client()
     result = (await sb.table(TABLE).select("*").eq("user_id", uid)

@@ -394,9 +394,43 @@ Open `/admin` in the **old bot** → **Old → New Bot Migration**:
 
 Both bots accept `/start` and run the existing reaction manager features. The new bot does not redirect users back to itself. No additional SQL migration is required for dual-token polling; retain and back up your existing Supabase database. Telegram polling is used for both manager bots, while worker bot webhooks/keepalive continue through the existing HTTP server.
 
+## Admin controls for Premium and working bots
+
+### Turn Premium off or on
+
+In a private chat with a manager bot, open **/admin → Premium Settings**.
+Choose **Turn Premium OFF → Save changes** to give users free access to the
+main bot and workers. Choose **Turn Premium ON → Save changes** to restore
+the payment requirement. **Discard** cancels the draft. Premium starts ON.
+
+The two managers and all workers in the same process share the saved setting
+immediately. The existing `settings` table stores `premium_required` across
+restarts. Keep write access to this table restricted to the server role.
+The **Admin settings permissions** section of `supabase_schema.sql` contains
+the grants for installations that previously allowed public writes.
+
+While Premium is OFF, workers can react for unpaid owners, subject to normal
+chat settings and Telegram permissions. New checkouts and startup payment
+notices stop. Already issued orders can still be verified. Existing paid terms
+continue to run and keep their original expiry dates.
+
+### List and copy working bot usernames
+
+In **/admin → Working Worker Bots**, send a positive count such as `100`.
+The private admin response shows how many bots qualified. Each username
+appears on its own line with an **@**. Use the code block’s copy icon to copy
+the list. Small lists also get a **Copy All** button, which Telegram limits to
+256 characters. Longer lists that span messages include page controls and a
+complete `working_bots.txt` file.
+
+The check uses active Supabase workers, their running state, current owner
+access, Telegram’s live bot identity and the configured webhook or polling
+route. It skips duplicate usernames and unreachable bots. It sends no test
+reactions and cannot guarantee permissions in a particular channel.
+
 ## Required Premium access
 
-One verified payment unlocks the selected term for the payer’s Telegram user ID
+With Premium ON, one verified payment unlocks the selected term for the payer’s Telegram user ID
 across the configured main bots and all workers. Admin accounts are exempt. Channel and
 group reactions require an active worker owner. Unpaid visitors see the
 Premium notice on /start. Workers direct checkout to the second manager when configured, otherwise to the main bot.
@@ -431,11 +465,11 @@ purchases or voluntary contributions.
 4. Run `python -B -m unittest` for offline tests. Use separate development bots,
    merchant test credentials where available, and an isolated Supabase project
    for integration testing. A verified test payment also grants access.
-5. Run one instance of `python main.py`. **When a payment method is configured,
+5. Run one instance of `python main.py`. **When Premium is ON and a payment method is configured,
    startup sends a Premium notice to existing unpaid, non-banned users.**
    Successfully delivered notices are recorded in `premium_notices`. If no
    provider is configured, new purchases and announcements are disabled.
-   Unpaid users remain locked out.
+   Unpaid users remain locked out while Premium is ON.
 
 ### Premium supporters and payment alerts
 
@@ -461,7 +495,7 @@ the directory. This feature uses the existing Premium tables and settings.
 section at the bottom of `supabase_schema.sql` in the Supabase SQL Editor and
 restart the bot once. Existing lifetime purchases and pending checkouts keep
 their original terms. Until this migration is applied, installations with
-the previous lifetime schema continue in lifetime mode with the editor disabled.
+the previous lifetime schema can still toggle Premium. Other plan edits require the migration.
 
 In a private chat with either main bot, open **/admin → Premium Settings**.
 One offer applies to all users. Admins can edit both prices, enable or disable

@@ -26,6 +26,7 @@ import hmac
 import logging
 import os
 import random
+import re
 import time
 
 from aiohttp import web
@@ -50,6 +51,7 @@ from aiogram.types import (
 
 import db
 import access
+import premium
 from ui import IKB
 from config import MAIN_BOT_TOKEN, ADMIN_USER_ID, ADMIN_USER_IDS
 
@@ -137,6 +139,44 @@ _ROW_TTL = 15.0
 _row_cache: dict[str, tuple[float, dict | None]] = {}
 _CHAT_CFG_TTL = 12.0
 _chat_cfg_cache: dict[tuple[str, int], tuple[float, dict]] = {}
+
+
+async def _verified_username(token: str) -> str | None:
+    """Probe the registered client without changing its webhook or sending a reaction."""
+    info = running_workers.get(token)
+    if not info or not is_live(token) or not info.get("bot"):
+        return None
+    bot = info["bot"]
+    try:
+        identity = await bot.get_me(request_timeout=5)
+        name = identity.username
+        if not identity.is_bot or identity.id != bot.id or not name or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", name):
+            return None
+        hook = await bot.get_webhook_info(request_timeout=5)
+        expected = _webhook_url(token) if info["mode"] == "webhook" else ""
+        if hook.url != expected or running_workers.get(token) is not info or not is_live(token):
+            return None
+    except (TelegramAPIError, OSError, asyncio.TimeoutError):
+        return None
+    return name
+
+
+async def working_usernames(limit: int) -> list[str]:
+    """Return up to limit distinct, currently reachable and eligible workers."""
+    rows = await db.get_all_active_bots()
+    allowed = (await premium.paid_user_ids() | access.ADMINS) if access.premium_required else None
+    candidates = [r["token"] for r in rows if r.get("owner_id") and is_live(r["token"])
+                  and (allowed is None or int(r["owner_id"]) in allowed)]
+    names = {}
+    # Stop as soon as the requested number is found, with bounded Telegram traffic.
+    start = 0
+    while start < len(candidates) and len(names) < limit:
+        batch = candidates[start:start + min(10, limit - len(names))]
+        start += len(batch)
+        for username in await asyncio.gather(*(_verified_username(token) for token in batch)):
+            if username:
+                names.setdefault(username.lower(), "@" + username)
+    return list(names.values())
 
 
 async def _get_row_cached(token: str):
@@ -577,13 +617,17 @@ def _unregister_webhook_worker(token: str):
     _row_cache.pop(token, None)
 
 
+def _webhook_url(token: str) -> str:
+    return f"{_BASE_URL}/wh/{_path_id(token)}"
+
+
 async def _set_webhook(token: str) -> str:
     """Return: "ok" | "unauthorized" | "failed"."""
     info = running_workers.get(token)
     bot = info.get("bot") if info else None
     if bot is None:
         return "failed"
-    url = f"{_BASE_URL}/wh/{_path_id(token)}"
+    url = _webhook_url(token)
     for attempt in range(3):
         try:
             await bot.set_webhook(

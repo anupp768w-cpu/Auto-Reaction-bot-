@@ -218,6 +218,17 @@ class PremiumTests(unittest.IsolatedAsyncioTestCase):
             await self.dp.feed_update(self.worker,update)
             react.assert_awaited_once()
 
+    async def test_free_mode_worker_reacts_without_owner_payment(self):
+        post = {"message_id": 1, "date": 1, "chat": {"id": -123, "type": "channel"}}
+        with patch.object(access, "premium_required", False), \
+             patch("worker_manager._get_row_safe", return_value={"owner_id": 88}), \
+             patch("worker_manager._chat_reaction_config", return_value=(True, ["🔥"], False)), \
+             patch("worker_manager._react_to_post") as react:
+            for event in ("channel_post", "edited_channel_post"):
+                await self.dp.feed_update(self.worker, Update.model_validate({"update_id": 1, event: post}))
+            self.assertEqual(react.await_count, 2)
+            self.active.assert_not_awaited()
+
     async def test_notices(self):
         sb = MagicMock()
         table = sb.table.return_value

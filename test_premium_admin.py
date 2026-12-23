@@ -21,6 +21,8 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
             "RAZORPAY_KEY_ID": "test", "RAZORPAY_KEY_SECRET": "test",
             "BINANCE_PAY_CERT_SN": "test", "BINANCE_PAY_SECRET": "test"
         }, clear=True))
+        self.enterContext(patch.object(access, "premium_required", True))
+        self.enterContext(patch.object(access, "_owner_cache", {}))
         self.saved = premium.defaults()
         self.enterContext(patch.object(access, "ADMINS", {12}))
         self.enterContext(patch.object(main, "ADMIN_IDS", {12}))
@@ -90,6 +92,68 @@ class EditorTests(unittest.IsolatedAsyncioTestCase):
         msg = await self.send("pay:methods", uid=13)
         self.assertEqual([row[0].callback_data for row in msg.reply_markup.inline_keyboard],
                          ["pay:Razorpay:99.00:1m", "pay:Binance Pay:2.50:1m"])
+
+    async def test_toggle_uses_draft_and_rechecks_owners_after_save(self):
+        with patch("db.set_setting") as save, patch("premium.current", return_value=None) as current:
+            panel = await self.send("adm:premium")
+            self.assertIn("Turn Premium OFF", panel.reply_markup.inline_keyboard[0][0].text)
+            await self.send("adm:premium:require:off")
+            await self.send("adm:premium:discard")
+            save.assert_not_awaited()
+            self.assertTrue(access.premium_required)
+            await self.send("adm:premium:require:off")
+            self.assertFalse(await access.owner_active({"owner_id": 13}))
+            panel = await self.send("adm:premium:save")
+            save.assert_awaited_once_with("premium_required", "off")
+            self.assertIn("Premium OFF", panel.text)
+            self.assertNotIn(13, access._owner_cache)
+            self.assertTrue(await access.owner_active({"owner_id": 13}))
+            self.assertTrue(await access.active(13))
+            self.assertFalse(await access.owner_active(None))
+            current.assert_awaited_once_with(13)
+            self.assertIn("Free access", (await self.send("/premium", uid=13)).text)
+            with patch("premium.create") as create:
+                for data in ["pay:methods", "pay:Razorpay:49.00:lifetime", "pay:Binance Pay:1.00:lifetime"]:
+                    self.assertIn("Free access", (await self.send(data, uid=13)).text)
+                create.assert_not_awaited()
+            self.assertTrue((await self.send("adm:premium:require:on", uid=13)).show_alert)
+            await self.send("adm:premium:require:on")
+            await self.send("adm:premium:save")
+            save.assert_awaited_with("premium_required", "on")
+            self.assertFalse(await access.owner_active({"owner_id": 13}))
+            current.return_value = {"status": "paid", "expires_at": None}
+            self.assertTrue(await access.active(15))
+            self.save.assert_not_awaited()
+
+    async def test_free_access_allows_main_menu_and_stops_notices(self):
+        access.premium_required = False
+        with patch("main._main_pending_channels", return_value=[]), patch("db.get_setting", return_value=""), \
+             patch("main._QUALIFY_ON_START", False), patch("db.get_all_user_ids") as recipients:
+            welcome = await self.send("/start", uid=13)
+            self.assertIn(main.BTN_MY_BOTS, welcome.text)
+            await access.notify_existing(self.bot)
+            recipients.assert_not_awaited()
+
+    async def test_free_mode_still_checks_pending_payments(self):
+        access.premium_required = False
+        previous = {"status": "pending"}
+        with patch("premium.current", return_value=previous), patch("access.reconcile", return_value="pending") as check:
+            await self.send("pay:check", uid=13)
+            check.assert_awaited_once_with(previous, self.bot)
+
+    async def test_restart_reads_flag_and_failed_write_keeps_requirement(self):
+        sb = MagicMock()
+        sb.table().select().limit().execute = AsyncMock()
+        with patch("db.get_client", return_value=sb), patch("premium.check_schema"), \
+             patch("db.get_setting", side_effect=["off", "on", "bad"]) as read, \
+             patch.object(access, "issuer_name", None):
+            for required in [False, True, True]:
+                await access.initialize("TestManager")
+                self.assertEqual(access.premium_required, required)
+                read.assert_awaited_with("premium_required", "on")
+        with patch("db.set_setting", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            await access.set_requirement(False)
+        self.assertTrue(access.premium_required)
 
     async def test_restore_button_label(self):
         self.saved["button"] = "Go"

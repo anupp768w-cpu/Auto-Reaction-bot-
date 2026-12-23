@@ -36,8 +36,13 @@ def button(text, action):
 
 def panel(config, changes):
     options = premium.plans(config)
-    text = ["💎 <b>Premium settings</b>", "",
-            f"Access duration · <b>{premium.term_label(config['term'])}</b>"]
+    required = changes.get("required", access.premium_required)
+    mode = "🟢 Premium ON · Payment required" if required else "🔴 Premium OFF · Free access"
+    label = "After saving · " if "required" in changes else ""
+    text = ["💎 <b>Premium settings</b>", "", f"{label}<b>{mode}</b>"]
+    if not required:
+        text.append("Main and worker bots are free. New payments and Premium notices are paused.")
+    text.append(f"Access duration · <b>{premium.term_label(config['term'])}</b>")
     text.append(f"Payment button · {html.escape(access.button_text(config))}")
     toggles = []
     for name, (key, currency, _, _) in premium.PROVIDERS.items():
@@ -45,9 +50,9 @@ def panel(config, changes):
         status = "Off" if not enabled else ("Ready" if name in options else "Check credentials or price")
         text.append(f"{name} · <b>{html.escape(config[key])} {currency}</b> · {status}")
         toggles.append(button(f"{'Disable' if enabled else 'Enable'} {name}", "toggle:" + key))
-    if not options:
+    if required and not options:
         text.append("\n⚠️ No payment method is available. Unpaid users will remain locked out.")
-    text.append("\nChanges apply to new orders only. Existing purchases and pending orders keep their terms.")
+    text.append("\nExisting purchases keep their expiry dates. Pending payments are still verified.")
     rows = [
         [button("✏️ INR price", "inr"), button("✏️ USDT price", "usdt")],
         [button("📅 Access duration", "term")],
@@ -57,8 +62,14 @@ def panel(config, changes):
         [button("👁 Preview messages", "preview")],
         [supporters.directory_button()],
     ]
+    if premium.legacy_schema:
+        rows = []
+        text.append("Update the Premium plan editor schema to edit prices and plans.")
+    toggle = (button("🔴 Turn Premium OFF", "require:off") if required
+              else button("🟢 Turn Premium ON", "require:on"))
+    rows.insert(0, [toggle])
     if changes:
-        text.append("\n<b>Unsaved changes</b> · Select Save to publish this offer.")
+        text.append("\n<b>Unsaved changes</b> · Select Save changes to apply.")
         rows.append([button("✅ Save changes", "save"), button("Discard", "discard")])
     rows.append([IKB(text="🔙 Admin home", callback_data="adm:home")])
     return "\n".join(text), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -98,12 +109,12 @@ async def show(message, state, changes, *, edit=True):
 
 
 async def handle(callback, state):
-    if callback.from_user.id not in access.ADMINS or callback.message.chat.type != "private":
+    if (callback.from_user.id not in access.ADMINS or callback.message.chat.type != "private"
+            or callback.message.chat.id != callback.from_user.id):
         return await callback.answer("Use an administrator’s private chat.", show_alert=True)
-    if premium.legacy_schema:
-        return await callback.answer("Apply the Premium plan editor section of supabase_schema.sql "
-                                     "in Supabase, then restart the bot.", show_alert=True)
     action = callback.data.removeprefix("adm:premium").lstrip(":")
+    if premium.legacy_schema and action not in ("", "require:on", "require:off", "save", "discard"):
+        return await callback.answer("Update the Premium plan editor schema first.", show_alert=True)
     if not action:
         await callback.answer()
         return await show(callback.message, state, {})
@@ -127,7 +138,12 @@ async def handle(callback, state):
         return await callback.message.edit_text(text, reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[[button(access.button_text(config), "sample")], [button("🔙 Back", "back")]]))
     op, _, value = action.partition(":")
-    if op == "choose" and value in PRESETS:
+    if op == "require" and value in ("on", "off"):
+        if (value == "on") == access.premium_required:
+            changes.pop("required", None)
+        else:
+            changes["required"] = value == "on"
+    elif op == "choose" and value in PRESETS:
         changes["term"] = value
     elif op == "toggle" and value in ("inr", "usdt"):
         key = value + "_enabled"
@@ -136,7 +152,14 @@ async def handle(callback, state):
     elif op == "reset" and value in ("notice", "thanks", "button"):
         changes[value] = ""
     elif action == "save" and changes:
-        await premium.save_settings(changes)
+        required = changes.pop("required", None)
+        try:
+            if changes:
+                await premium.save_settings(changes)
+            if required is not None:
+                await access.set_requirement(required)
+        except Exception:
+            return await callback.answer("Could not save all changes. Reopen Premium settings to check.", show_alert=True)
         changes = {}
     elif action == "discard":
         changes = {}

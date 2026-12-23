@@ -261,6 +261,7 @@ class AdminPanelFlow(StatesGroup):
     waiting_ban_id = State()
     waiting_unban_id = State()
     waiting_user_lookup = State()
+    waiting_worker_count = State()
     waiting_main_fj_channel = State()
     waiting_ref_reward = State()
     waiting_ref_min = State()
@@ -1183,6 +1184,7 @@ def _admin_home_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [IKB(text="📊 Statistics", callback_data="adm:stats")],
+            [IKB(text="🟢 Working Worker Bots", callback_data="adm:working")],
             [IKB(text="📈 Reaction Analytics & Health", callback_data="adm:analytics")],
             [
                 IKB(text="📢 Broadcast Now", callback_data="adm:broadcast", style="success"),
@@ -1769,6 +1771,108 @@ async def on_adm_stats(callback: CallbackQuery, state: FSMContext):
         ),
     )
     await callback.answer()
+
+
+_worker_scan = asyncio.Lock()
+
+
+@dp.callback_query(F.data == "adm:working")
+async def ask_worker_count(callback: CallbackQuery, state: FSMContext):
+    uid = callback.from_user.id
+    if not _admin_check(uid) or callback.message.chat.type != "private" or callback.message.chat.id != uid:
+        return await callback.answer("Open /admin in your private chat.", show_alert=True)
+    await state.set_state(AdminPanelFlow.waiting_worker_count)
+    await callback.answer()
+    await callback.message.edit_text(
+        "🟢 <b>Working Worker Bots</b>\n\nHow many usernames do you need? Send a number like <b>100</b>. "
+        "I’ll check Telegram connectivity and Premium access. Channel permissions may vary.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[IKB(text="🔙 Back", callback_data="adm:home")]]),
+    )
+
+
+@dp.message(AdminPanelFlow.waiting_worker_count, F.text, ~F.text.startswith("/"))
+async def receive_worker_count(message: Message, state: FSMContext):
+    uid = message.from_user.id
+    if not _admin_check(uid) or message.chat.type != "private" or message.chat.id != uid:
+        return
+    raw = message.text.strip()
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or int(raw) < 1:
+        return await message.answer("Send a positive whole number, for example 100.")
+    if _worker_scan.locked():
+        return await message.answer("A worker check is already running. Please try again shortly.")
+    count = int(raw)
+    async with _worker_scan:
+        await state.clear()
+        progress = await message.answer("🔎 Checking working bots…")
+        try:
+            names = await worker_manager.working_usernames(count)
+        except Exception as exc:
+            logger.warning("Worker check failed (%s)", type(exc).__name__)
+            return await progress.edit_text("Could not check workers. Please try again from /admin.")
+    caption = f"🟢 Working Worker Bots · {len(names)} of {count} requested"
+    if len(names) < count:
+        caption += "\nNo more eligible workers could be verified."
+    if not names:
+        return await progress.edit_text(caption, reply_markup=_worker_list_keyboard("", 0, 1))
+    pages = _worker_list_pages(names)
+    if len(pages) > 1:
+        await state.update_data(worker_pages=pages)
+        await message.answer_document(
+            BufferedInputFile("\n".join(names).encode("utf-8"), filename="working_bots.txt"),
+            caption="Full list of verified usernames",
+        )
+    await progress.edit_text(caption + "\nUse the copy icon on the list below to copy the usernames.")
+    await message.answer(_worker_block(pages[0]), reply_markup=_worker_list_keyboard(pages[0], 0, len(pages)))
+
+
+def _worker_list_pages(names):
+    # Up to 100 maximum-length Telegram usernames easily fit in one code block.
+    pages = []
+    current = ""
+    for name in names:
+        if len(current) + len(name) + 1 > 4000:
+            pages.append(current)
+            current = ""
+        current = f"{current}\n{name}" if current else name
+    if current:
+        pages.append(current)
+    return pages
+
+
+def _worker_block(listing):
+    # Keep counts and navigation outside the clipboard payload.
+    return f'<pre><code class="language-text">{html.escape(listing)}</code></pre>'
+
+
+def _worker_list_keyboard(listing, page, total):
+    rows = []
+    if 0 < len(listing) <= 256:  # Telegram CopyTextButton limit
+        label = "📋 Copy All" if total == 1 else "📋 Copy this page"
+        rows.append([IKB(text=label, copy_text=CopyTextButton(text=listing))])
+    if total > 1:
+        nav = []
+        if page:
+            nav.append(IKB(text="‹ Previous", callback_data=f"adm:working:{page-1}"))
+        if page + 1 < total:
+            nav.append(IKB(text=f"Next › {page+2}/{total}", callback_data=f"adm:working:{page+1}"))
+        rows.append(nav)
+    rows.append([IKB(text="🔄 Check again", callback_data="adm:working"),
+                 IKB(text="🔙 Admin Home", callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.regexp(r"^adm:working:[0-9]{1,9}$"))
+async def working_page(callback: CallbackQuery, state: FSMContext):
+    uid = callback.from_user.id
+    if not _admin_check(uid) or callback.message.chat.type != "private" or callback.message.chat.id != uid:
+        return await callback.answer("Open /admin in your private chat.", show_alert=True)
+    pages = (await state.get_data()).get("worker_pages", [])
+    index = int(callback.data.rsplit(":", 1)[1])
+    if index >= len(pages):
+        return await callback.answer("List expired. Run another check.", show_alert=True)
+    await callback.answer()
+    await callback.message.edit_text(_worker_block(pages[index]),
+                                     reply_markup=_worker_list_keyboard(pages[index], index, len(pages)))
 
 
 @dp.callback_query(F.data == "adm:analytics")

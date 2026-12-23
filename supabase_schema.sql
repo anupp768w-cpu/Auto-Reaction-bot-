@@ -204,7 +204,6 @@ create index if not exists idx_scheduled_broadcasts_time on scheduled_broadcasts
 -- ------------------------------------------------------------
 -- alter table worker_bots enable row level security;
 -- alter table force_join_channels enable row level security;
--- alter table settings enable row level security;
 -- alter table users enable row level security;
 -- alter table scheduled_broadcasts enable row level security;
 -- alter table main_force_join_channels enable row level security;
@@ -286,6 +285,10 @@ revoke all on function record_worker_reaction_event(text, bigint, boolean, text)
 revoke all on function record_worker_reaction_event(text, bigint, boolean, text) from anon;
 revoke all on function record_worker_reaction_event(text, bigint, boolean, text) from authenticated;
 grant execute on function record_worker_reaction_event(text, bigint, boolean, text) to service_role;
+
+-- Admin settings permissions. Only the backend may change global bot settings.
+revoke insert, update, delete, truncate on public.settings from public, anon, authenticated;
+grant select, insert, update on public.settings to service_role;
 
 -- Required Premium access. Only the backend can read or update checkout data.
 create table if not exists public.premium_orders (
